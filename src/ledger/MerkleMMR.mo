@@ -329,13 +329,15 @@ module {
     if (peakIndex >= peaks.size()) return false;
     if (current != peaks[peakIndex]) return false;
 
+    // Bag the peaks in the order generateProof returns them (highest first),
+    // exactly as recomputeBaggedRoot does: acc := H(peak, acc) for each lower
+    // peak. (Thebes Core Team, 2026-09-09: the previous fold ran from the last
+    // peak upwards and rejected every proof of a range with more than one peak.)
     var root : ?Blob = null;
-    var i = peaks.size();
-    while (i > 0) {
-      i -= 1;
+    for (p in peaks.vals()) {
       root := switch (root) {
-        case null ?peaks[i];
-        case (?acc) ?hashNode(peaks[i], acc);
+        case null ?p;
+        case (?acc) ?hashNode(p, acc);
       };
     };
 

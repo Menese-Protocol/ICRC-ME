@@ -32,7 +32,6 @@ import Bal "RegionBalances";
 import Allow "Allowances";
 import BLog "BlockLog";
 import Cert "CertifiedTree";
-import Bloom "BloomFilter";
 import Archive "Archive";
 
 shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
@@ -108,55 +107,110 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
     }
   };
 
-  // Dedup: keyed on (caller_principal, created_at_time, amount, memo_hash) to
-  // avoid false collisions between different users or different transactions.
-  // Bloom filter provides O(1) fast-path; Map is exact fallback.
-  var bloomState : Bloom.State = Bloom.newState(86_400_000_000_000); // 24h window
+  // Dedup window (ICRC-1 TX_WINDOW / PERMITTED_DRIFT). The key is built by the
+  // *DedupKey functions below; the Map in the DEDUP section is authoritative.
   let TX_WINDOW_NS : Nat64 = 86_400_000_000_000;
   let PERMITTED_DRIFT_NS : Nat64 = 60_000_000_000;
 
-  /// Build a dedup key from (caller, timestamp, amount, memo).
-  /// Every variable-length field is length-prefixed to prevent cross-field ambiguity.
-  /// SHA256 output is the fixed-size key for Map and Bloom filter.
-  func buildDedupKey(caller : Principal, ts : Nat64, amount : Nat, memo : ?Blob) : Blob {
-    let digest = Sha256.Digest(#sha256);
-    // Principal: length-prefixed (variable 0-29 bytes)
-    let pb = Principal.toBlob(caller);
-    digest.writeArray([Nat8.fromNat(pb.size())]);
-    digest.writeBlob(pb);
-    // Timestamp: fixed 8-byte big-endian (no length prefix needed)
-    let tsN = Nat64.toNat(ts);
-    digest.writeArray([
-      Nat8.fromNat((tsN / 72057594037927936) % 256),
-      Nat8.fromNat((tsN / 281474976710656) % 256),
-      Nat8.fromNat((tsN / 1099511627776) % 256),
-      Nat8.fromNat((tsN / 4294967296) % 256),
-      Nat8.fromNat((tsN / 16777216) % 256),
-      Nat8.fromNat((tsN / 65536) % 256),
-      Nat8.fromNat((tsN / 256) % 256),
-      Nat8.fromNat(tsN % 256),
-    ]);
-    // Amount: length-prefixed big-endian (prevents boundary confusion with memo tag)
-    if (amount == 0) { digest.writeArray([1, 0]) } else {
-      var tmp = amount; var bc : Nat = 0;
-      while (tmp > 0) { tmp /= 256; bc += 1 };
-      digest.writeArray([Nat8.fromNat(bc)]); // byte count prefix
-      let bytes = Array.tabulate<Nat8>(bc, func(i) {
-        Nat8.fromNat((amount / (256 ** (bc - 1 - i))) % 256)
-      });
-      digest.writeArray(bytes);
-    };
-    // Memo: presence flag + length-prefixed content
-    switch (memo) {
-      case (?m) {
-        digest.writeArray([0x01]);
-        // Length as 2-byte big-endian (max memo = 256 bytes)
-        digest.writeArray([Nat8.fromNat(m.size() / 256), Nat8.fromNat(m.size() % 256)]);
-        digest.writeBlob(m);
-      };
-      case null { digest.writeArray([0x00]) };
-    };
-    digest.sum()
+  // ICRC-1 deduplication: two calls are duplicates iff "all the transfer argument
+  // fields and the caller have the same values". The key is therefore SHA-256 over
+  // an operation tag, the caller, and EVERY field of the argument record, each
+  // field self-delimiting (presence flags, length prefixes) so no two distinct
+  // payloads can encode to the same byte string. Subaccounts are normalised
+  // (null == 32 zero bytes) because both name the same account.
+  // (Thebes Core Team, 2026-09-10: the previous key covered only caller,
+  // created_at_time, amount and memo, so two payments to DIFFERENT recipients
+  // with equal amount and timestamp collided and the second was refused as a
+  // Duplicate of the first; a transfer and an approve could collide likewise.)
+  let DEDUP_TAG_TRANSFER : Nat8 = 0x01;
+  let DEDUP_TAG_APPROVE : Nat8 = 0x02;
+  let DEDUP_TAG_TRANSFER_FROM : Nat8 = 0x03;
+  let ZERO_SUBACCOUNT : Blob = Blob.fromArray(Array.repeat<Nat8>(0, 32));
+
+  func dedupWriteNat64(d : Sha256.Digest, v : Nat64) {
+    let n = Nat64.toNat(v);
+    d.writeArray(Array.tabulate<Nat8>(8, func(i) { Nat8.fromNat((n / (256 ** (7 - i))) % 256) }));
+  };
+
+  func dedupWriteNat(d : Sha256.Digest, v : Nat) {
+    // byte-count prefix then big-endian bytes; 0 encodes as one zero byte
+    var tmp = v; var bc : Nat = 0;
+    while (tmp > 0) { tmp /= 256; bc += 1 };
+    if (bc == 0) { d.writeArray([1, 0]); return };
+    d.writeArray([Nat8.fromNat(bc)]);
+    d.writeArray(Array.tabulate<Nat8>(bc, func(i) { Nat8.fromNat((v / (256 ** (bc - 1 - i))) % 256) }));
+  };
+
+  func dedupWriteBlob(d : Sha256.Digest, b : Blob) {
+    // 4-byte big-endian length prefix: memos are bounded by maxMemoLength, an
+    // init argument, so a 2-byte prefix would not be self-delimiting for all ledgers
+    let n = b.size();
+    d.writeArray([Nat8.fromNat((n / 16777216) % 256), Nat8.fromNat((n / 65536) % 256), Nat8.fromNat((n / 256) % 256), Nat8.fromNat(n % 256)]);
+    d.writeBlob(b);
+  };
+
+  func dedupWriteOptNat(d : Sha256.Digest, v : ?Nat) {
+    switch (v) { case (?x) { d.writeArray([0x01]); dedupWriteNat(d, x) }; case null { d.writeArray([0x00]) } };
+  };
+
+  func dedupWriteOptNat64(d : Sha256.Digest, v : ?Nat64) {
+    switch (v) { case (?x) { d.writeArray([0x01]); dedupWriteNat64(d, x) }; case null { d.writeArray([0x00]) } };
+  };
+
+  func dedupWriteOptBlob(d : Sha256.Digest, v : ?Blob) {
+    switch (v) { case (?x) { d.writeArray([0x01]); dedupWriteBlob(d, x) }; case null { d.writeArray([0x00]) } };
+  };
+
+  func dedupWriteSubaccount(d : Sha256.Digest, s : ?Blob) {
+    dedupWriteBlob(d, switch (s) { case (?b) b; case null ZERO_SUBACCOUNT });
+  };
+
+  func dedupWriteAccount(d : Sha256.Digest, a : T.Account) {
+    dedupWriteBlob(d, Principal.toBlob(a.owner));
+    dedupWriteSubaccount(d, a.subaccount);
+  };
+
+  func dedupDigest(tag : Nat8, caller : Principal) : Sha256.Digest {
+    let d = Sha256.Digest(#sha256);
+    d.writeArray([tag]);
+    dedupWriteBlob(d, Principal.toBlob(caller));
+    d
+  };
+
+  func transferDedupKey(caller : Principal, a : T.TransferArgs) : Blob {
+    let d = dedupDigest(DEDUP_TAG_TRANSFER, caller);
+    dedupWriteSubaccount(d, a.from_subaccount);
+    dedupWriteAccount(d, a.to);
+    dedupWriteNat(d, a.amount);
+    dedupWriteOptNat(d, a.fee);
+    dedupWriteOptBlob(d, a.memo);
+    dedupWriteOptNat64(d, a.created_at_time);
+    d.sum()
+  };
+
+  func approveDedupKey(caller : Principal, a : T.ApproveArgs) : Blob {
+    let d = dedupDigest(DEDUP_TAG_APPROVE, caller);
+    dedupWriteSubaccount(d, a.from_subaccount);
+    dedupWriteAccount(d, a.spender);
+    dedupWriteNat(d, a.amount);
+    dedupWriteOptNat(d, a.expected_allowance);
+    dedupWriteOptNat64(d, a.expires_at);
+    dedupWriteOptNat(d, a.fee);
+    dedupWriteOptBlob(d, a.memo);
+    dedupWriteOptNat64(d, a.created_at_time);
+    d.sum()
+  };
+
+  func transferFromDedupKey(caller : Principal, a : T.TransferFromArgs) : Blob {
+    let d = dedupDigest(DEDUP_TAG_TRANSFER_FROM, caller);
+    dedupWriteSubaccount(d, a.spender_subaccount);
+    dedupWriteAccount(d, a.from);
+    dedupWriteAccount(d, a.to);
+    dedupWriteNat(d, a.amount);
+    dedupWriteOptNat(d, a.fee);
+    dedupWriteOptBlob(d, a.memo);
+    dedupWriteOptNat64(d, a.created_at_time);
+    d.sum()
   };
 
   // ═══════════════════════════════════════════════════════
@@ -189,70 +243,91 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
 
   func now() : Nat64 { Nat64.fromNat(Int.abs(Time.now())) };
 
-  // Dedup entries store (dedupKey -> (blockIndex, timestamp)) so we can prune by age.
+  // ═══════════════════════════════════════════════════════
+  //  DEDUP — check before, record after
+  // ═══════════════════════════════════════════════════════
+  //
+  // (Thebes Core Team, 2026-09-10) Three defects fixed here:
+  //  1. The key used to be REGISTERED inside the check, before the balance /
+  //     allowance validation, pointing at a guessed block index. A refused call
+  //     therefore poisoned its own retry for 24 h with #Duplicate naming a block
+  //     that never recorded it. Now dedupCheck is read-only and commitTx records
+  //     the key only after the block is appended, with the REAL block index —
+  //     the same order as DFINITY's apply_transaction. There is no await between
+  //     the check and the commit, so the pair runs as one atomic message.
+  //  2. At the cap, entries still inside the window were evicted, so a retry
+  //     inside the window could execute twice. Now only EXPIRED entries are ever
+  //     pruned (a retry with their timestamp is rejected as TooOld), and at the
+  //     cap new deduplicated calls are refused with TemporarilyUnavailable.
+  //  3. A two-window Bloom filter on created_at_time gated the exact lookup; it
+  //     rotates on wall-clock time and can drop a timestamp up to
+  //     PERMITTED_DRIFT + prune slack before its retry window closes, reporting
+  //     "never seen" for a real duplicate. The Map lookup is now always consulted.
+
   type DedupEntry = { blockIndex : Nat; timestamp : Nat64 };
+  /// A deduplication record pending commit: null when the call carried no created_at_time.
+  type Dedup = ?{ key : Blob; ts : Nat64 };
+
   var recentTxEntries = Map.empty<Blob, DedupEntry>();
   var dedupMapSize : Nat = 0;
-  let DEDUP_MAP_CAP : Nat = 500_000; // hard ceiling — emergency eviction if exceeded
+  /// Live (in-window) entries held at most. At the cap new deduplicated calls are
+  /// refused; nothing inside the window is ever evicted.
+  let DEDUP_MAP_CAP : Nat = 500_000;
 
-  // Adaptive pruning: scales with map size. Emergency eviction at hard cap.
+  // Expired-only pruning. An entry is expired once no retry could still carry
+  // its timestamp: ts + TX_WINDOW + PERMITTED_DRIFT < now (plus 60 s slack).
   var dedupPruneCounter : Nat = 0;
   func pruneDedupMap() {
     dedupPruneCounter += 1;
-    // Normal pruning every 5th call; emergency every call if at cap
-    let emergency = dedupMapSize >= DEDUP_MAP_CAP;
-    if (not emergency and dedupPruneCounter % 5 != 0) return;
+    let atCap = dedupMapSize >= DEDUP_MAP_CAP;
+    if (not atCap and dedupPruneCounter % 5 != 0) return;
     let n = now();
-    let cutoff = if (emergency) {
-      // Emergency: aggressively evict anything older than half the window
-      n - TX_WINDOW_NS / 2
-    } else {
-      n - TX_WINDOW_NS - PERMITTED_DRIFT_NS - 60_000_000_000
-    };
-    let batchSize = if (emergency) 2000 else Nat.min(500, Nat.max(20, dedupMapSize / 100));
+    let horizon = TX_WINDOW_NS + PERMITTED_DRIFT_NS + 60_000_000_000;
+    if (n < horizon) return;
+    let cutoff = n - horizon;
+    let batchSize = if (atCap) 2000 else Nat.min(500, Nat.max(20, dedupMapSize / 100));
     let toDelete = List.empty<Blob>();
-    var count : Nat = 0;
-    for ((key, entry) in Map.entries(recentTxEntries)) {
-      if (count >= batchSize) return;
-      if (entry.timestamp < cutoff) {
-        List.add(toDelete, key);
-        count += 1;
-      };
+    label scan for ((key, entry) in Map.entries(recentTxEntries)) {
+      if (List.size(toDelete) >= batchSize) break scan;
+      if (entry.timestamp < cutoff) List.add(toDelete, key);
     };
     for (key in List.values(toDelete)) {
-      ignore Map.delete(recentTxEntries, Blob.compare, key);
-      dedupMapSize -= 1;
+      if (Map.delete(recentTxEntries, Blob.compare, key)) dedupMapSize -= 1;
     };
   };
 
-  func checkDedupAndTime(caller : Principal, created_at_time : ?Nat64, amount : Nat, memo : ?Blob) : { #ok; #TooOld; #InFuture : Nat64; #Duplicate : Nat } {
+  /// Read-only: validates the time window and looks the key up. Writes nothing
+  /// to the dedup state (pruning removes only expired entries).
+  func dedupCheck(created_at_time : ?Nat64, mkKey : () -> Blob) : { #ok : Dedup; #TooOld; #InFuture : Nat64; #Duplicate : Nat; #Full } {
     pruneDedupMap();
     switch (created_at_time) {
-      case null #ok;
+      case null #ok(null);
       case (?ts) {
         let n = now();
         if (ts + TX_WINDOW_NS + PERMITTED_DRIFT_NS < n) return #TooOld;
         if (ts > n + PERMITTED_DRIFT_NS) return #InFuture(n);
-        let dedupKey = buildDedupKey(caller, ts, amount, memo);
-        // Bloom fast path (keyed on timestamp for window; dedupKey for exact match)
-        if (not Bloom.mightContain(bloomState, ts, n)) {
-          Bloom.add(bloomState, ts, n);
-          Map.add(recentTxEntries, Blob.compare, dedupKey, { blockIndex = BLog.length(blockState); timestamp = ts });
-          dedupMapSize += 1;
-          return #ok;
+        let key = mkKey();
+        switch (Map.get(recentTxEntries, Blob.compare, key)) {
+          case (?entry) return #Duplicate(entry.blockIndex);
+          case null {};
         };
-        // Exact check with full dedup key
-        switch (Map.get(recentTxEntries, Blob.compare, dedupKey)) {
-          case (?entry) #Duplicate(entry.blockIndex);
-          case null {
-            Bloom.add(bloomState, ts, n);
-            Map.add(recentTxEntries, Blob.compare, dedupKey, { blockIndex = BLog.length(blockState); timestamp = ts });
-            dedupMapSize += 1;
-            #ok
-          };
-        };
+        if (dedupMapSize >= DEDUP_MAP_CAP) return #Full;
+        #ok(?{ key; ts })
       };
     };
+  };
+
+  /// Append the block, then record its dedup key against the block's real index.
+  func commitTx(tx : T.Transaction, effectiveFee : ?Nat, dedup : Dedup) : Nat {
+    let idx = appendAndCertify(tx, effectiveFee);
+    switch (dedup) {
+      case (?d) {
+        Map.add(recentTxEntries, Blob.compare, d.key, { blockIndex = idx; timestamp = d.ts });
+        dedupMapSize += 1;
+      };
+      case null {};
+    };
+    idx
   };
 
   func validateMemo(memo : ?Blob) : ?Text {
@@ -319,11 +394,12 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
       case (?e) return #Err(#GenericError({ error_code = 101; message = e })); case null {};
     };
 
-    switch (checkDedupAndTime(caller, transferArgs.created_at_time, amount, transferArgs.memo)) {
+    let dedup : Dedup = switch (dedupCheck(transferArgs.created_at_time, func() : Blob { transferDedupKey(caller, transferArgs) })) {
       case (#TooOld) return #Err(#TooOld);
       case (#InFuture(t)) return #Err(#CreatedInFuture({ ledger_time = t }));
       case (#Duplicate(idx)) return #Err(#Duplicate({ duplicate_of = idx }));
-      case (#ok) {};
+      case (#Full) return #Err(#TemporarilyUnavailable);
+      case (#ok(d)) d;
     };
 
     // Burn — enforce min_burn_amount
@@ -334,7 +410,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
         case (#ok(())) {};
       };
       let tx = makeTx("burn", ?from, null, null, amount, ?fee, transferArgs.memo);
-      let idx = appendAndCertify(tx, ?fee);
+      let idx = commitTx(tx, ?fee, dedup);
       return #Ok(idx);
     };
 
@@ -345,7 +421,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
         case (#ok(())) {};
       };
       let tx = makeTx("mint", null, ?to, null, amount, null, transferArgs.memo);
-      let idx = appendAndCertify(tx, null);
+      let idx = commitTx(tx, null, dedup);
       return #Ok(idx);
     };
 
@@ -355,7 +431,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
       case (#ok(())) {};
     };
     let tx = makeTx("transfer", ?from, ?to, null, amount, ?fee, transferArgs.memo);
-    let idx = appendAndCertify(tx, ?fee);
+    let idx = commitTx(tx, ?fee, dedup);
     #Ok(idx)
   };
 
@@ -394,11 +470,12 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
       case (?e) return #Err(#GenericError({ error_code = 101; message = e })); case null {};
     };
 
-    switch (checkDedupAndTime(caller, approveArgs.created_at_time, approveArgs.amount, approveArgs.memo)) {
+    let dedup : Dedup = switch (dedupCheck(approveArgs.created_at_time, func() : Blob { approveDedupKey(caller, approveArgs) })) {
       case (#TooOld) return #Err(#TooOld);
       case (#InFuture(t)) return #Err(#CreatedInFuture({ ledger_time = t }));
       case (#Duplicate(idx)) return #Err(#Duplicate({ duplicate_of = idx }));
-      case (#ok) {};
+      case (#Full) return #Err(#TemporarilyUnavailable);
+      case (#ok(d)) d;
     };
 
     // Deduct fee FIRST (atomic: if approve fails, restore fee)
@@ -424,8 +501,18 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
       case (#ok(())) {};
     };
 
+    // The approve fee leaves the holder's balance; account for it the way
+    // transfer fees are accounted for (collector, else the pool), so that
+    // icrc1_total_supply keeps equalling the sum of balances.
+    // (Thebes Core Team, 2026-09-09: previously the fee was debited and
+    // neither credited nor returned, overstating supply by one fee per approve.)
+    switch (feeCollector) {
+      case (?fc) { Bal.credit(balState, fc, fee) };
+      case null { balState.tokenPool += fee };
+    };
+
     let tx = makeTx("approve", ?from, null, ?spender, approveArgs.amount, ?fee, approveArgs.memo);
-    let idx = appendAndCertify(tx, ?fee);
+    let idx = commitTx(tx, ?fee, dedup);
     #Ok(idx)
   };
 
@@ -463,11 +550,12 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
       case (?e) return #Err(#GenericError({ error_code = 101; message = e })); case null {};
     };
 
-    switch (checkDedupAndTime(caller, tfArgs.created_at_time, amount, tfArgs.memo)) {
+    let dedup : Dedup = switch (dedupCheck(tfArgs.created_at_time, func() : Blob { transferFromDedupKey(caller, tfArgs) })) {
       case (#TooOld) return #Err(#TooOld);
       case (#InFuture(t)) return #Err(#CreatedInFuture({ ledger_time = t }));
       case (#Duplicate(idx)) return #Err(#Duplicate({ duplicate_of = idx }));
-      case (#ok) {};
+      case (#Full) return #Err(#TemporarilyUnavailable);
+      case (#ok(d)) d;
     };
 
     // Check + use allowance (skip if self-transfer)
@@ -508,7 +596,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
         case (#ok(())) {};
       };
       let tx = makeTx("burn", ?from, null, ?spender, amount, null, tfArgs.memo);
-      let idx = appendAndCertify(tx, null);
+      let idx = commitTx(tx, null, dedup);
       return #Ok(idx);
     };
 
@@ -525,7 +613,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
         case (#ok(())) {};
       };
       let tx = makeTx("mint", null, ?to, ?spender, amount, null, tfArgs.memo);
-      let idx = appendAndCertify(tx, null);
+      let idx = commitTx(tx, null, dedup);
       return #Ok(idx);
     };
 
@@ -542,7 +630,7 @@ shared(initMsg) persistent actor class IndexedLedger(args : T.InitArgs) = self {
     };
 
     let tx = makeTx("transfer", ?from, ?to, ?spender, amount, ?fee, tfArgs.memo);
-    let idx = appendAndCertify(tx, ?fee);
+    let idx = commitTx(tx, ?fee, dedup);
     #Ok(idx)
   };
 
